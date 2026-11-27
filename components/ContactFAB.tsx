@@ -46,6 +46,9 @@ const UI_TEXT: Record<LanguageCode, {
   listening: string;
   typing: string;
   greeting: string;
+  // Spoken aloud once, the first time the chat opens — shorter and more
+  // natural for voice than the fuller on-screen `greeting` text.
+  spokenGreeting: string;
   muteSpeech: string;
   unmuteSpeech: string;
 }> = {
@@ -55,7 +58,8 @@ const UI_TEXT: Record<LanguageCode, {
     placeholder: "Type your question…",
     listening: "Listening…",
     typing: "Typing…",
-    greeting: "Hi! I'm the Hopewell Hospital assistant. Ask me about our services, doctors, or how to book an appointment.",
+    greeting: "Hi! I'm the Hopewell Hospital assistant. Could you share your name and phone number so our team can assist you better? You're also welcome to just ask me about our services, doctors, or how to book an appointment.",
+    spokenGreeting: "Welcome to Hopewell Hospital. Please share your name and number to help us assist you better.",
     muteSpeech: "Mute spoken replies",
     unmuteSpeech: "Unmute spoken replies",
   },
@@ -65,7 +69,8 @@ const UI_TEXT: Record<LanguageCode, {
     placeholder: "अपना सवाल लिखें…",
     listening: "सुन रहे हैं…",
     typing: "लिख रहे हैं…",
-    greeting: "नमस्ते! मैं होपवेल हॉस्पिटल का सहायक हूँ। हमारी सेवाओं, डॉक्टरों या अपॉइंटमेंट बुक करने के बारे में पूछें।",
+    greeting: "नमस्ते! मैं होपवेल हॉस्पिटल का सहायक हूँ। कृपया अपना नाम और फ़ोन नंबर बताएं ताकि हमारी टीम आपकी बेहतर सहायता कर सके। आप हमारी सेवाओं, डॉक्टरों या अपॉइंटमेंट बुक करने के बारे में भी सीधे पूछ सकते हैं।",
+    spokenGreeting: "होपवेल हॉस्पिटल में आपका स्वागत है। बेहतर सहायता के लिए कृपया अपना नाम और नंबर बताएं।",
     muteSpeech: "बोलकर जवाब देना बंद करें",
     unmuteSpeech: "बोलकर जवाब देना शुरू करें",
   },
@@ -180,6 +185,14 @@ export default function ContactFAB() {
   // (vs. the visitor typing) so a reply is only read aloud when the
   // question that prompted it was actually asked by voice.
   const lastInputWasVoiceRef = useRef(false);
+  // Once the backend confirms this conversation has already produced a CRM
+  // lead (visitor shared name + phone), stop telling it to look again —
+  // the full history keeps getting resent every turn and would otherwise
+  // re-extract the same pair and push a duplicate lead each time.
+  const leadCapturedRef = useRef(false);
+  // Speaks the welcome/ask-for-details greeting once, the first time the
+  // chat is opened — not on every subsequent open/close toggle.
+  const greetingSpokenRef = useRef(false);
   // Populated from speechSynthesis.getVoices(), which starts empty and
   // fills in asynchronously (via the voiceschanged event) — reading it
   // too early, before any voices have loaded, is how `speak()` ends up
@@ -374,11 +387,16 @@ export default function ContactFAB() {
       const res = await fetch("/api/chatbot", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: next.filter((m) => !isGreeting(m)), language: detectedLanguage }),
+        body: JSON.stringify({
+          messages: next.filter((m) => !isGreeting(m)),
+          language: detectedLanguage,
+          leadCaptured: leadCapturedRef.current,
+        }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error ?? "Something went wrong");
       setMessages((m) => [...m, { role: "assistant", content: json.reply }]);
+      if (json.leadCaptured) leadCapturedRef.current = true;
       if (askedByVoice) speak(json.voiceReply ?? json.reply, detectedLanguage);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
@@ -525,10 +543,21 @@ export default function ContactFAB() {
           // recognition.start() made iOS abort voice input outright
           // (claiming the audio-output session collided with acquiring the
           // microphone for speech recognition).
+          //
+          // The very first time the chat is opened, speak the welcome
+          // greeting itself as that unlocking utterance — a real spoken
+          // greeting serves the same "unlock" purpose as a silent one, so
+          // there's no need for both. Later opens just do the silent
+          // unlock as before, since the greeting only needs saying once.
           if (!chatOpen && ttsSupported) {
-            const unlock = new SpeechSynthesisUtterance(" ");
-            unlock.volume = 0;
-            window.speechSynthesis.speak(unlock);
+            if (!greetingSpokenRef.current && speechEnabled) {
+              greetingSpokenRef.current = true;
+              speak(UI_TEXT[language].spokenGreeting, language);
+            } else {
+              const unlock = new SpeechSynthesisUtterance(" ");
+              unlock.volume = 0;
+              window.speechSynthesis.speak(unlock);
+            }
           }
           setChatOpen((v) => !v);
         }}

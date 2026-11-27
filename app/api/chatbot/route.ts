@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ApiError, GoogleGenAI, Type } from "@google/genai";
 import { z } from "zod";
 import { buildSiteContext } from "@/lib/chatbot-context";
+import { pushChatbotLead } from "@/lib/vrcare-crm";
 
 const bodySchema = z.object({
   messages: z
@@ -14,6 +15,10 @@ const bodySchema = z.object({
     .min(1)
     .max(20),
   language: z.enum(["en", "hi"]).default("en"),
+  // Set once this conversation has already produced a CRM lead, so the
+  // same name+phone mentioned earlier in the (resent, full) history
+  // doesn't push a duplicate lead on every later turn.
+  leadCaptured: z.boolean().optional().default(false),
 });
 
 const LANGUAGE_NAMES: Record<"en" | "hi", string> = {
@@ -147,11 +152,21 @@ function stripMarkdown(text: string): string {
 // text would otherwise leak straight into the visible chat reply. This
 // recovers the "reply" field's text even out of truncated/malformed JSON,
 // so visitors only ever see prose, never JSON syntax.
-function extractReplyFields(rawText: string): { reply: string; voiceReply?: string } {
+function extractReplyFields(rawText: string): {
+  reply: string;
+  voiceReply?: string;
+  leadName?: string;
+  leadPhone?: string;
+} {
   try {
     const parsed = JSON.parse(rawText);
     if (parsed && typeof parsed === "object" && typeof parsed.reply === "string") {
-      return { reply: parsed.reply, voiceReply: typeof parsed.voiceReply === "string" ? parsed.voiceReply : undefined };
+      return {
+        reply: parsed.reply,
+        voiceReply: typeof parsed.voiceReply === "string" ? parsed.voiceReply : undefined,
+        leadName: typeof parsed.leadName === "string" ? parsed.leadName : undefined,
+        leadPhone: typeof parsed.leadPhone === "string" ? parsed.leadPhone : undefined,
+      };
     }
   } catch {
     // Fall through to the best-effort recovery below.
@@ -205,7 +220,10 @@ The visitor has selected ${languageName} as their preferred language. Reply in $
 RESPONSE FORMAT
 Return both of the following for every reply:
 - "reply": the full answer as written for the chat window — can include specific page paths (e.g. "/services/orthopaedics") and a few sentences of detail, exactly as described above.
-- "voiceReply": the same answer rewritten to be read aloud by a voice assistant — one or two short sentences, the direct answer only, in natural spoken ${languageName}. Never include page paths, URLs, or phrases like "you can visit /appointment" — if the full reply points somewhere, just say it in words (e.g. "you can book an appointment with us" instead of naming the path). Never read out a phone number digit-by-digit or describe formatting.`;
+- "voiceReply": the same answer rewritten to be read aloud by a voice assistant — one or two short sentences, the direct answer only, in natural spoken ${languageName}. Never include page paths, URLs, or phrases like "you can visit /appointment" — if the full reply points somewhere, just say it in words (e.g. "you can book an appointment with us" instead of naming the path). Never read out a phone number digit-by-digit or describe formatting.
+
+LEAD CAPTURE
+Look across the WHOLE conversation so far (not just the latest message) for a point where the visitor has clearly given BOTH their own name AND a phone number (e.g. "I'm Raju, you can reach me on 9876543210"). If both are present anywhere in the conversation, include them as "leadName" and "leadPhone". If either is missing, ambiguous, or it's a phone number for someone else (e.g. the hospital's own number quoted back), leave both fields out entirely — do not guess or invent either value.`;
     const generationConfig = {
       systemInstruction,
       // Asking for both "reply" and "voiceReply" roughly doubles the
@@ -220,13 +238,15 @@ Return both of the following for every reply:
         properties: {
           reply: { type: Type.STRING },
           voiceReply: { type: Type.STRING },
+          leadName: { type: Type.STRING },
+          leadPhone: { type: Type.STRING },
         },
         required: ["reply", "voiceReply"],
       },
     };
 
     const response = await generateWithResilience(ai, contents, generationConfig);
-    let { reply, voiceReply } = extractReplyFields(response.text ?? "");
+    let { reply, voiceReply, leadName, leadPhone } = extractReplyFields(response.text ?? "");
 
     // A fabricated doctor name is usually a one-off — regenerating once
     // typically self-corrects, since the model isn't deterministic. If it
@@ -249,9 +269,24 @@ Return both of the following for every reply:
       }
     }
 
+    // Push a CRM lead the first time this conversation yields both a name
+    // and a phone number — never again after that, since the full history
+    // (including whatever message first contained them) is resent on
+    // every later turn and would otherwise re-extract the same pair.
+    let leadCapturedNow = false;
+    if (!parsed.data.leadCaptured && leadName?.trim() && leadPhone?.trim()) {
+      const transcript = parsed.data.messages
+        .map((m) => `${m.role === "user" ? "Visitor" : "Assistant"}: ${m.content}`)
+        .join("\n")
+        .slice(0, 1500);
+      void pushChatbotLead({ name: leadName.trim(), phone: leadPhone.trim(), transcript });
+      leadCapturedNow = true;
+    }
+
     return NextResponse.json({
       reply: stripMarkdown(reply),
       ...(voiceReply && { voiceReply: stripMarkdown(voiceReply) }),
+      leadCaptured: parsed.data.leadCaptured || leadCapturedNow,
     });
   } catch (err) {
     if (err instanceof ApiError) {

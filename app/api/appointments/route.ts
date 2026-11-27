@@ -4,6 +4,7 @@ import { z } from "zod";
 import { format } from "date-fns";
 import { sendAppointmentConfirmation, sendAppointmentAlert } from "@/lib/email";
 import { appendAppointmentToSheet } from "@/lib/google-sheets";
+import { pushAppointmentLead } from "@/lib/vrcare-crm";
 import { auth } from "@/lib/auth";
 
 /* ── Validation schema ── */
@@ -83,6 +84,16 @@ export async function POST(req: NextRequest) {
       appointmentDate: dateStr,
       timeSlot:        data.timeSlot,
       reason:          data.reason,
+    });
+
+    void pushAppointmentLead({
+      patientName:        data.patientName,
+      patientPhone:       data.patientPhone,
+      patientEmail:       data.patientEmail,
+      doctorName,
+      appointmentDateISO: format(appointment.appointmentDate, "yyyy-MM-dd"),
+      timeSlot:           data.timeSlot,
+      reason:             data.reason,
     });
 
     return NextResponse.json({ success: true, refNumber, id: appointment.id }, { status: 201 });
